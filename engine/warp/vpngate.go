@@ -647,7 +647,8 @@ func FetchVPNGate(ctx context.Context, o VPNGateFetchOptions) ([]VPNGateNode, er
 	)
 	o.report(fmt.Sprintf("节点去重合并：本次新抓 %d 个（主源 %d + 镜像 %d + Riseup %d），复用近 12h 缓存 %d 个，合计 %d 个（%d 个国家）",
 		liveUnique, len(primaryNodes), len(mirrorNodes), len(riseupNodes), cacheKept, len(nodes), countCountries(nodes)))
-
+nodes = filterAINodesPre(nodes)
+	o.report(fmt.Sprintf("AI 严格筛选（日韩 + 1~10人）：留存 %d 个候选节点，开始补证与测延迟…", len(nodes)))
 	// 只对尚未有非启发式分类结论的节点做 IP 补证，避免历史缓存节点反复耗尽 ip-api / ipwho.is 额度。
 	needEnrich := make([]VPNGateNode, 0, len(nodes))
 	seenNeed := make(map[string]bool)
@@ -750,7 +751,82 @@ func FetchVPNGate(ctx context.Context, o VPNGateFetchOptions) ([]VPNGateNode, er
 		}
 		return a.SpeedBps > b.SpeedBps
 	})
+	nodes = filterAINodesPost(nodes, 20)
+	o.report(fmt.Sprintf("AI 最终精选：日韩 1~10 人绿标家宽共 %d 个", len(nodes)))
 	return nodes, nil
+}
+
+func isTargetCountry(cc string) bool {
+	cc = strings.ToUpper(strings.TrimSpace(cc))
+	return cc == "KR" || cc == "JP"
+}
+
+func isNoisyPublicRelay(n VPNGateNode) bool {
+	h := strings.ToLower(n.Host)
+	op := strings.ToLower(n.Operator)
+	return strings.HasPrefix(h, "public-vpn") ||
+		strings.Contains(h, "opengw.net") ||
+		strings.Contains(op, "daiyuu nobori")
+}
+
+func filterAINodesPre(nodes []VPNGateNode) []VPNGateNode {
+	out := make([]VPNGateNode, 0, len(nodes))
+	for _, n := range nodes {
+		if !isTargetCountry(n.CC) {
+			continue
+		}
+		if n.Sessions < 1 || n.Sessions > 10 {
+			continue
+		}
+		if n.Class == "datacenter" || isNoisyPublicRelay(n) {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+func filterAINodesPost(nodes []VPNGateNode, perCountryCap int) []VPNGateNode {
+	res := make([]VPNGateNode, 0, len(nodes))
+	for _, n := range nodes {
+		if !isTargetCountry(n.CC) {
+			continue
+		}
+		if n.Sessions < 1 || n.Sessions > 10 {
+			continue
+		}
+		if n.Class != "residential" || isNoisyPublicRelay(n) {
+			continue
+		}
+		res = append(res, n)
+	}
+	sort.SliceStable(res, func(i, j int) bool {
+		a, b := res[i], res[j]
+		if (a.LatencyMS > 0) != (b.LatencyMS > 0) {
+			return a.LatencyMS > 0
+		}
+		if a.Sessions != b.Sessions {
+			return a.Sessions < b.Sessions
+		}
+		if a.LatencyMS != b.LatencyMS {
+			return a.LatencyMS < b.LatencyMS
+		}
+		return a.SpeedBps > b.SpeedBps
+	})
+	if perCountryCap <= 0 {
+		return res
+	}
+	counts := map[string]int{}
+	out := make([]VPNGateNode, 0, len(res))
+	for _, n := range res {
+		cc := strings.ToUpper(n.CC)
+		if counts[cc] >= perCountryCap {
+			continue
+		}
+		counts[cc]++
+		out = append(out, n)
+	}
+	return out
 }
 
 func buildFetchHTTPClient(stack *ipStack, activeSocks, subSocks string, timeout time.Duration) *http.Client {
