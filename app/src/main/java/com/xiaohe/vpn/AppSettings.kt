@@ -12,7 +12,7 @@ import android.content.Context
  *  - 主题默认浅色（用户明确要求），电脑版默认也是 light。
  */
 data class AppSettings(
-    val proto: String = "awg",
+    val proto: String = "wg",
     val psiphon: Boolean = false,
     /**
      * 连接模式：
@@ -67,9 +67,9 @@ data class AppSettings(
      *
      * 数据结构对齐电脑版「住宅池」页：开关 + 出口地区（国家）+ 具体节点。
      */
-    val openvpn: Boolean = false,
+    val openvpn: Boolean = true,
     /** OpenVPN 出口国家（ISO-2，"" = 自动：按延迟/可用性挑）。 */
-    val openvpnCountry: String = "",
+    val openvpnCountry: String = "KR",
     /** 固定节点 ID（"" = 自动：该国里挑第一个可用节点）。 */
     val openvpnNodeId: String = "",
     /** 固定节点的显示名（只用于日志与界面）。 */
