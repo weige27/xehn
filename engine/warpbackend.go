@@ -292,15 +292,15 @@ func (b *warpBackend) RefreshVPNGateNodes(ctx context.Context, subMode bool, rep
 
 	fetch := func() ([]warp.VPNGateNode, error) {
 		return warp.FetchVPNGate(ctx, warp.VPNGateFetchOptions{
-			UnderlayProto:    "awg",
-			UnderlayPrefer:     b.preferEndpoint("awg"),
-			UnderlayPreferList: b.loadVerified("awg", 8),
+			UnderlayProto:    "wg",
+			UnderlayPrefer:     b.preferEndpoint("wg"),
+			UnderlayPreferList: b.loadVerified("wg", 8),
 			UnderlayOnVerified: func(endpoint string, bps int64) {
-				b.rememberVerified("awg", endpoint, bps)
+				b.rememberVerified("wg", endpoint, bps)
 			},
 			UnderlayOnDead: func(endpoint string) {
-				b.forgetEndpointIf("awg", endpoint)
-				b.forgetVerifiedEndpoint("awg", endpoint)
+				b.forgetEndpointIf("wg", endpoint)
+				b.forgetVerifiedEndpoint("wg", endpoint)
 			},
 			UnderlaySocks:     underlaySocks,
 			UseActiveSocks:    activeSocks,
@@ -822,6 +822,9 @@ func (b *warpBackend) TestOpenVPNNodes(
 	if handshake <= 0 {
 		handshake = defaultHandshakeTimeout
 	}
+	if proto == "" {
+		proto = "wg"
+	}
 	// 订阅模式已经连上（内核在跑）时，握手测速必须走**订阅节点前置**：
 	// 用户随后就是经前置连这些节点的，经 WARP 测出来的结果与真实链路无关
 	// （真机日志里成片「经 WARP 连接节点失败: context deadline exceeded」，
@@ -879,6 +882,18 @@ func (b *warpBackend) TestOpenVPNNodes(
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	done := 0
+	const maxOKPerCountry = 10
+	targetCCs := map[string]bool{}
+	for _, id := range order {
+		if cc := ccOfNodeID(id); cc != "" {
+			targetCCs[cc] = true
+		}
+	}
+	okByCC := map[string]int{}
+	probeCtx, earlyCancel := context.WithCancel(ctx)
+	defer earlyCancel()
+	var earlyOnce sync.Once
+
 	results := make(map[string]OpenVPNProbe, len(order))
 dispatch:
 	for _, id := range order {
@@ -886,12 +901,26 @@ dispatch:
 			report("测速已停止，剩余节点不再测")
 			break dispatch
 		}
-		// 8 个 worker 全忙时 `sem <-` 会一直阻塞：以前 ctx 已经取消了也照样
-		// 卡在这里，整次调用永远不返回，界面就一直停在「测试中…」。
+		if probeCtx.Err() != nil {
+			break dispatch
+		}
+		cc := ccOfNodeID(id)
+		mu.Lock()
+		ccFull := cc != "" && okByCC[cc] >= maxOKPerCountry
+		allFull := allCountriesFullLocked(targetCCs, okByCC, maxOKPerCountry)
+		mu.Unlock()
+		if allFull {
+			break dispatch
+		}
+		if ccFull {
+			continue dispatch
+		}
 		select {
 		case sem <- struct{}{}:
-		case <-ctx.Done():
-			report("测速已停止，剩余节点不再测")
+		case <-probeCtx.Done():
+			if ctx.Err() != nil {
+				report("测速已停止，剩余节点不再测")
+			}
 			break dispatch
 		}
 		id, cfg := id, cfgByID[id]
@@ -899,38 +928,23 @@ dispatch:
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			// 握手 + 真下载：只测握手的话，界面上「3341ms」这种数字看不出
-			// 「能握手但只有几 KB/s」的节点，而那正是用户最需要筛掉的。
-			//
-			// 预算 12s 是**整次测速**（每条流各自 TCP+TLS+首字节，然后预热 0.8s +
-			// 采样 2s）。2026-11-09 起测速改成「4 条并发流 + 稳态窗口」，与
-			// speedtest 同口径：单流在跨境链路上只能测到真实值的几十分之一
-			//（真机：日本家宽节点单流 70 KB/s，speedtest 实测 17 Mbps）。
-			// 时间从这个预算里出，所以给 12s；测速本身还有并发槽位
-			//（见 warp.measureThroughOpenVPN）。
+			if probeCtx.Err() != nil {
+				return
+			}
 			started := time.Now()
 			var d time.Duration
 			var bps int64
 			var stage string
 			var perr error
-			// **是否在测「当前正在用的那个出口节点」**（2026-11-30）。
-			//
-			// 为什么必须记：OpenVPN 服务端通常只保留同证书的一条会话，第二次
-			// 握手会把手上的那条踢掉 —— 表现就是「用一会儿突然 EOF，重连后又
-			// 能连上」。真机日志里每次断开前都有探测/测速活动，需要能区分
-			// 「只是探测（走前置节点，与出口无关）」和「真的二次登录了同一个节点」。
-			//
-			// 这里只**记录**，不改变行为：先取证，确认是不是这条路径再决定
-			// 要不要跳过（用户明确要求「先别改，等验证完再说」）。
 			if b.isCurrentEgress(id) {
 				report(fmt.Sprintf(
 					"[测速] 注意：正在测的节点「%s」就是当前 OpenVPN 出口 —— "+
 						"这一步会用同一份证书再握手一次，可能踢掉正在用的会话", id))
 			}
 			if frontSocks != "" {
-				d, bps, stage, perr = warp.ProbeOpenVPNSpeedViaSOCKS(ctx, frontSocks, cfg, probeTimeout, 12*time.Second)
+				d, bps, stage, perr = warp.ProbeOpenVPNSpeedViaSOCKS(probeCtx, frontSocks, cfg, probeTimeout, 12*time.Second)
 			} else {
-				d, bps, stage, perr = warp.ProbeOpenVPNSpeed(ctx, under, cfg, probeTimeout, 12*time.Second)
+				d, bps, stage, perr = warp.ProbeOpenVPNSpeed(probeCtx, under, cfg, probeTimeout, 12*time.Second)
 			}
 			if b.isCurrentEgress(id) {
 				report(fmt.Sprintf(
@@ -939,22 +953,11 @@ dispatch:
 			}
 			p := OpenVPNProbe{ID: id, MS: d.Milliseconds(), Bps: bps, OK: perr == nil}
 			if perr == nil && bps <= 0 {
-				// 「握手成功但没测到速度」必须说清是哪一步失败：DNS/TCP/TLS 还是
-				// 真的没数据。只写「速度未测」的话，下次还是没法判断。
 				p.Note = stage
 			}
 			if perr != nil {
 				p.Error = perr.Error()
 				p.Upstream = isUnderlayFailure(perr)
-				// **上游没接通不等于节点坏了**（0.2.96）。
-				//
-				// 真机日志（2026-12-01 003553）里 48 个失败节点中 19 个是
-				// `经 WARP 连接节点失败: context deadline exceeded` —— 这是我们
-				// 拨不到节点，节点的真实状态未知。把它们也拉黑 10 分钟，等于
-				// 「WARP 前置抖了一下，整批节点被判死」，用户看到的就是
-				// 「我总感觉有些能用的节点被判超时了」。
-				//
-				// 所以这一支只报告、不记账：下一轮连接照样会试它们。
 				if !p.Upstream {
 					b.markOpenVPNFailed(id)
 				} else {
@@ -967,9 +970,18 @@ dispatch:
 			results[id] = p
 			done++
 			n := done
+			if p.OK && p.Bps > 0 {
+				if nodeCC := ccOfNodeID(id); nodeCC != "" {
+					okByCC[nodeCC]++
+					if allCountriesFullLocked(targetCCs, okByCC, maxOKPerCountry) {
+						earlyOnce.Do(func() {
+							report(fmt.Sprintf("已凑齐每国 %d 个可用节点，提前结束测速！", maxOKPerCountry))
+							earlyCancel()
+						})
+					}
+				}
+			}
 			mu.Unlock()
-			// 带上单节点总耗时：下次再出现「卡在 N/M」时，能直接看出是某个
-			// 节点拖住了 worker，还是整体停摆。
 			report(fmt.Sprintf("握手测试 %d/%d：%s %s（%.1fs）",
 				n, len(order), id, probeSummary(p), time.Since(started).Seconds()))
 		}()
@@ -994,9 +1006,29 @@ dispatch:
 	} else {
 		report(fmt.Sprintf("握手测试完成：%d 个节点里 %d 个能握手", len(out), okCount))
 	}
-	// 中途停止不算失败：已测出的结果照样交给 UI 落盘，下次排序能用上。
 	return out, nil
 }
+
+func ccOfNodeID(id string) string {
+	if i := strings.IndexByte(id, '-'); i > 0 {
+		return strings.ToUpper(id[:i])
+	}
+	return ""
+}
+
+func allCountriesFullLocked(targets map[string]bool, okByCC map[string]int, limit int) bool {
+	if len(targets) == 0 {
+		return false
+	}
+	for cc := range targets {
+		if okByCC[cc] < limit {
+			return false
+		}
+	}
+	return true
+}
+	
+
 
 // preferResponsive 把「本轮延迟测试有响应（>0）」的节点稳定地排到前面。
 // 只在**没有 rank 缓存**时用（有缓存时那一份就是按实测速度排的，更准）。
