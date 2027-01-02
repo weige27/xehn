@@ -95,6 +95,10 @@ type warpBackend struct {
 	verified []verifiedEndpoint
 	// VPN Gate 节点缓存（OpenVPN 出口的候选池）。懒加载，落盘在 workDir。
 	vpnGate *warp.VPNGateCache
+	// nodeMem 是 OpenVPN 节点记忆（上次成功节点 + 每节点成功/失败历史），
+	// 懒加载，落盘在 workDir/openvpn-node-memory.json。用途是让出口 IP
+	// 尽量稳定：刷新时保留上次节点、连接时把它排第一（见 rememberOpenVPNNodeSuccess）。
+	nodeMem *openvpnNodeMemory
 
 	// subExit 是订阅出口的 WARP 上游（netstack 模式 + 内部 SOCKS5）。
 	// 0.2.68 起订阅模式直连、不再建 WARP 上游，这个字段只会是 nil；
@@ -290,18 +294,21 @@ func (b *warpBackend) RefreshVPNGateNodes(ctx context.Context, subMode bool, rep
 	}
 	excludeIDs := b.recentFailedOpenVPNIDs()
 
-	fetch := func() ([]warp.VPNGateNode, error) {
+	// 上次成功节点随抓取一起传下去：筛选时优先保留它（保持 IP 稳定）。
+	keepNodeID := b.lastOpenVPNNodeID()
+	fetch := func(proto string) ([]warp.VPNGateNode, error) {
 		return warp.FetchVPNGate(ctx, warp.VPNGateFetchOptions{
-			UnderlayProto:    "wg",
-			UnderlayPrefer:     b.preferEndpoint("wg"),
-			UnderlayPreferList: b.loadVerified("wg", 8),
+			UnderlayProto:    proto,
+			UnderlayPrefer:     b.preferEndpoint(proto),
+			UnderlayPreferList: b.loadVerified(proto, 8),
 			UnderlayOnVerified: func(endpoint string, bps int64) {
-				b.rememberVerified("wg", endpoint, bps)
+				b.rememberVerified(proto, endpoint, bps)
 			},
 			UnderlayOnDead: func(endpoint string) {
-				b.forgetEndpointIf("wg", endpoint)
-				b.forgetVerifiedEndpoint("wg", endpoint)
+				b.forgetEndpointIf(proto, endpoint)
+				b.forgetVerifiedEndpoint(proto, endpoint)
 			},
+			KeepNodeID: keepNodeID,
 			UnderlaySocks:     underlaySocks,
 			UseActiveSocks:    activeSocks,
 			UseActiveVPN:      activeSystemVPN,
@@ -315,7 +322,18 @@ func (b *warpBackend) RefreshVPNGateNodes(ctx context.Context, subMode bool, rep
 			Report:  report,
 		})
 	}
-	nodes, err := fetch()
+	// 抓节点先走 WireGuard（干净、省电）；失败再切 AWG 重试一次。
+	// AWG 是带伪装的 WireGuard，在 DPI 干扰 WG 握手的网络下存活率高，
+	// 抓列表是整条链的起点，这里必须有保险丝。订阅模式不走 WARP，
+	// 没有这一档（失败时换前置节点重试，见下）。
+	nodes, err := fetch("wg")
+	if err != nil && !subMode {
+		report(fmt.Sprintf("WireGuard 抓节点失败（%v），切 AWG 重试一次…", err))
+		nodes, err = fetch("awg")
+		if err == nil {
+			report("AWG 抓节点成功（本轮网络下 WireGuard 握手可能被干扰）")
+		}
+	}
 	if err != nil && subMode && carrierAPI > 0 {
 		// 前置节点死了就换一个再抓一次：临时内核的 select 组默认用第一个节点，
 		// 而公共订阅的第一个节点经常是死的。
@@ -330,7 +348,7 @@ func (b *warpBackend) RefreshVPNGateNodes(ctx context.Context, subMode bool, rep
 		}
 		if name, ok := b.rotateSubFront(carrierAPI, frontNodes, triedFront); ok {
 			report(fmt.Sprintf("订阅模式：换前置节点「%s」再抓一次…", name))
-			nodes, err = fetch()
+			nodes, err = fetch("wg")
 		}
 	}
 	// 这里**不重置账号**：账号是启动时注册好、缓存在本机的，用户明确不接受
@@ -536,7 +554,7 @@ func (b *warpBackend) connectOpenVPN(
 		})
 		if err == nil {
 			b.rememberEndpoint(req.Proto, sess.Endpoint)
-			b.clearOpenVPNFailure(id)
+			b.rememberOpenVPNNodeSuccess(id, sess.ExitIP, sess.Country)
 
 			// 出口国家以实测为准；节点列表里自报的国家只在实测解析不到时兜底。
 			exitCountry := sess.Country
@@ -637,7 +655,7 @@ func (b *warpBackend) connectOpenVPNWithUnderlay(
 			Report: func(s string) { report("[openvpn] " + s) },
 		})
 		if err == nil {
-			b.clearOpenVPNFailure(id)
+			b.rememberOpenVPNNodeSuccess(id, sess.ExitIP, sess.Country)
 			exitCountry := sess.Country
 			if exitCountry == "" {
 				exitCountry = country
@@ -665,11 +683,21 @@ const openvpnFailTTL = 10 * time.Minute
 
 func (b *warpBackend) markOpenVPNFailed(id string) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.ovpnFailed == nil {
 		b.ovpnFailed = make(map[string]time.Time, 8)
 	}
 	b.ovpnFailed[id] = time.Now()
+	// 失败历史一并落盘（节点记忆）：进程重启后也知道谁最近失败过。
+	// 注意测速（TestOpenVPNNodes）的真握手失败也会走到这里 —— 那同样是
+	// 「这个节点现在连不上」的证据，记下来没问题；但测速成功不算连接
+	// 成功，不会更新「上次节点」（见 rememberOpenVPNNodeSuccess）。
+	mem := b.loadNodeMemoryLocked()
+	st := mem.stat(id)
+	st.Fail++
+	st.LastFailAt = time.Now().UnixMilli()
+	data := mem.snapshotLocked()
+	b.mu.Unlock()
+	writeNodeMemoryFile(b.nodeMemoryPath(), data)
 }
 
 func (b *warpBackend) clearOpenVPNFailure(id string) {
@@ -697,35 +725,232 @@ func (b *warpBackend) recentFailedOpenVPNIDs() map[string]bool {
 	return out
 }
 
-// freshOpenVPNIDs 过滤掉 openvpnFailTTL 内失败过的节点。
+// freshOpenVPNIDs 按「IP 稳定优先」重排连接候选：
 //
-// 全都失败过时（例如用户刚切到一个整体不可用的国家）清空记忆、原样返回：
-// 宁可再试一遍，也不要让「再点一次连接」变成永远没有候选。
+//	上次成功节点（不在失败冷却中）→ 其余候选（原顺序）→ 冷却中的（原顺序）
+//
+// 以前是把冷却中的直接剔除；现在改成垫后：候选够多时它们自然排不进
+// 前几名（原生路径只取前 3 个渲染），候选少时又不至于无点可用。
+// 上次节点排第一是节点记忆的核心：出口 IP 不变，AI 服务的风控最安静。
 func (b *warpBackend) freshOpenVPNIDs(ids []string, report func(string)) []string {
+	if len(ids) == 0 {
+		return ids
+	}
+	lastID := b.lastOpenVPNNodeID()
+	b.mu.Lock()
+	now := time.Now()
+	cooling := make(map[string]bool, len(b.ovpnFailed))
+	for id, at := range b.ovpnFailed {
+		if now.Sub(at) < openvpnFailTTL {
+			cooling[id] = true
+		}
+	}
+	b.mu.Unlock()
+
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	add := func(id string) {
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	lastFirst := false
+	if lastID != "" && !cooling[lastID] {
+		for _, id := range ids {
+			if id == lastID {
+				add(id)
+				lastFirst = true
+				break
+			}
+		}
+	}
+	coolingN := 0
+	for _, id := range ids {
+		if !cooling[id] {
+			add(id)
+		}
+	}
+	for _, id := range ids {
+		if cooling[id] {
+			coolingN++
+			add(id)
+		}
+	}
+	if lastFirst {
+		report(fmt.Sprintf("节点记忆：上次节点 %s 排第一优先连接（保持 IP 稳定）", lastID))
+	}
+	if coolingN > 0 && coolingN < len(ids) {
+		report(fmt.Sprintf("%d 个最近失败过的节点排到候选最后（%v 内不优先重试）", coolingN, openvpnFailTTL))
+	}
+	return out
+}
+
+// ---- OpenVPN 节点记忆（上次节点 + 成功/失败历史，落盘）----
+//
+// 为什么需要：节点池每次刷新都会变，候选顺序只看当轮筛选的话，每次连接
+// 的出口 IP 都可能不同。AI 服务（Claude / ChatGPT / Google）对 IP 频繁
+// 变动比对速度慢敏感得多。记住「上一次成功用的是哪个节点」，刷新时保留
+// 它、连接时排第一，IP 就稳住了；它死了或变脏了（共享 >100 / 机房）
+// 才换下一个，并把新赢家记成新的上次节点。
+type openvpnNodeMemory struct {
+	LastID string `json:"lastId,omitempty"`
+	LastIP string `json:"lastIp,omitempty"`
+	LastCC string `json:"lastCc,omitempty"`
+	LastAt int64  `json:"lastAt,omitempty"` // 毫秒
+	Nodes  map[string]*openvpnNodeStat `json:"nodes,omitempty"`
+}
+
+type openvpnNodeStat struct {
+	IP            string `json:"ip,omitempty"`
+	CC            string `json:"cc,omitempty"`
+	Success       int    `json:"success,omitempty"`
+	Fail          int    `json:"fail,omitempty"`
+	LastSuccessAt int64  `json:"lastSuccessAt,omitempty"` // 毫秒
+	LastFailAt    int64  `json:"lastFailAt,omitempty"`    // 毫秒
+}
+
+func (m *openvpnNodeMemory) stat(id string) *openvpnNodeStat {
+	if m.Nodes == nil {
+		m.Nodes = make(map[string]*openvpnNodeStat)
+	}
+	st, ok := m.Nodes[id]
+	if !ok {
+		st = &openvpnNodeStat{}
+		m.Nodes[id] = st
+	}
+	return st
+}
+
+// snapshotLocked 在持锁状态下序列化（调用方负责在锁外写文件）。
+// 顺带修剪：节点 ID 是 ip:port，池子天天换，不修剪文件会一直长大。
+// 只留最近活跃的 200 个（上次节点永远保留）。
+func (m *openvpnNodeMemory) snapshotLocked() []byte {
+	if len(m.Nodes) > 200 {
+		type entry struct {
+			id string
+			at int64
+		}
+		entries := make([]entry, 0, len(m.Nodes))
+		for id, st := range m.Nodes {
+			at := st.LastSuccessAt
+			if st.LastFailAt > at {
+				at = st.LastFailAt
+			}
+			entries = append(entries, entry{id, at})
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].at > entries[j].at })
+		kept := make(map[string]*openvpnNodeStat, 201)
+		for i, e := range entries {
+			if i >= 200 && e.id != m.LastID {
+				continue
+			}
+			kept[e.id] = m.Nodes[e.id]
+		}
+		m.Nodes = kept
+	}
+	data, _ := json.Marshal(m)
+	return data
+}
+
+func (b *warpBackend) nodeMemoryPath() string {
+	return filepath.Join(b.workDir, "openvpn-node-memory.json")
+}
+
+// loadNodeMemoryLocked 懒加载节点记忆（调用方必须持 b.mu）。
+func (b *warpBackend) loadNodeMemoryLocked() *openvpnNodeMemory {
+	if b.nodeMem != nil {
+		return b.nodeMem
+	}
+	m := &openvpnNodeMemory{}
+	if data, err := os.ReadFile(b.nodeMemoryPath()); err == nil {
+		_ = json.Unmarshal(data, m)
+	}
+	if m.Nodes == nil {
+		m.Nodes = make(map[string]*openvpnNodeStat)
+	}
+	b.nodeMem = m
+	return m
+}
+
+func writeNodeMemoryFile(path string, data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err == nil {
+		_ = os.Rename(tmp, path)
+	}
+}
+
+// lastOpenVPNNodeID 返回上次成功连接的节点 ID（没有记忆时为空串）。
+func (b *warpBackend) lastOpenVPNNodeID() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.ovpnFailed) == 0 {
-		return ids
+	return b.loadNodeMemoryLocked().LastID
+}
+
+// rememberOpenVPNNodeSuccess 记录一次真实连接成功：更新上次节点、成功
+// 计数，清除失败冷却，并把节点缓存里的 Last 标记同步过去（UI 与候选
+// 排序靠它认出上次节点）。exitIP/country 是实测出口，拿不到时用节点
+// 列表里的自报值兜底。
+//
+// 只在真实连接成功时调用（老路径两处 + 原生路径 markNativeEgressReady），
+// 测速握手成功不算 —— 测速通了不代表用户真的在用那个 IP。
+func (b *warpBackend) rememberOpenVPNNodeSuccess(id, exitIP, country string) {
+	if id == "" {
+		return
 	}
-	now := time.Now()
-	fresh := make([]string, 0, len(ids))
-	skipped := 0
-	for _, id := range ids {
-		if at, ok := b.ovpnFailed[id]; ok && now.Sub(at) < openvpnFailTTL {
-			skipped++
-			continue
+	b.mu.Lock()
+	mem := b.loadNodeMemoryLocked()
+	st := mem.stat(id)
+	now := time.Now().UnixMilli()
+	st.Success++
+	st.LastSuccessAt = now
+	if exitIP != "" {
+		st.IP = exitIP
+	}
+	if country != "" {
+		st.CC = country
+	}
+	mem.LastID = id
+	mem.LastAt = now
+	if exitIP != "" {
+		mem.LastIP = exitIP
+	}
+	if country != "" {
+		mem.LastCC = country
+	}
+	delete(b.ovpnFailed, id)
+	// 同步节点缓存的 Last 标记（内存 + 落盘），下次打开 App 列表里
+	// 上次节点仍然排最前，不必等刷新。
+	cache := b.vpnGate
+	cacheChanged := false
+	if cache != nil {
+		for i := range cache.Nodes {
+			want := cache.Nodes[i].ID == id
+			if cache.Nodes[i].Last != want {
+				cache.Nodes[i].Last = want
+				cacheChanged = true
+			}
+			if want {
+				if mem.LastIP == "" {
+					mem.LastIP = cache.Nodes[i].IP
+				}
+				if mem.LastCC == "" {
+					mem.LastCC = cache.Nodes[i].CC
+				}
+			}
 		}
-		fresh = append(fresh, id)
 	}
-	if len(fresh) == 0 {
-		report(fmt.Sprintf("全部 %d 个候选都在 %v 内失败过，清空失败记忆后重试", len(ids), openvpnFailTTL))
-		b.ovpnFailed = make(map[string]time.Time, 8)
-		return ids
+	data := mem.snapshotLocked()
+	b.mu.Unlock()
+	writeNodeMemoryFile(b.nodeMemoryPath(), data)
+	if cache != nil && cacheChanged {
+		_ = warp.SaveVPNGateCache(b.vpnGatePath(), cache)
 	}
-	if skipped > 0 {
-		report(fmt.Sprintf("跳过 %d 个最近失败过的节点（%v 内不重试）", skipped, openvpnFailTTL))
-	}
-	return fresh
 }
 
 // OpenVPNProbe 是一次「真握手 + 真下载」的结果。
