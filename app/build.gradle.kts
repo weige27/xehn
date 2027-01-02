@@ -16,8 +16,8 @@ android {
         // 缓存图标，版本号不变时覆盖安装会继续显示旧图标。
         // 规矩（见 docs/pitfalls.md 第 5 节）：每轮改动都要 +1，并在版本说明里写清这一版
         // 相对上一版变/没变什么。启动器按「包名 + versionCode」缓存图标，不递增会显示旧图标。
-        versionCode = 118
-        versionName = "0.2.114-ai"
+        versionCode = 119
+        versionName = "0.2.115-ai"
 
         // 只出 arm64 + arm。x86_64 仅在模拟器上有意义，需要额外跑一次
         // gomobile bind -target=android/amd64 并放入 libs/。
@@ -49,6 +49,26 @@ android {
 
     packaging {
         resources.excludes += setOf("/META-INF/{AL2.0,LGPL2.1}", "/META-INF/DEPENDENCIES")
+    }
+
+    // 固定签名：CI 每次打包若用随机生成的 debug 密钥，覆盖安装会报
+    // 「签名冲突」，只能卸载重装、设置与节点记忆全丢。把一份固定的
+    // debug 密钥以 base64 文本存仓库（debug.keystore.b64），构建时解码，
+    // 保证每次打包签名一致、可直接覆盖升级。注意这是公开仓库的 debug
+    // 密钥，只用于自用侧载，不要拿它签要分发给别人的包。
+    signingConfigs {
+        getByName("debug") {
+            val b64 = file("debug.keystore.b64")
+            if (b64.exists()) {
+                val ks = file("debug.keystore.p12")
+                ks.writeBytes(java.util.Base64.getMimeDecoder().decode(b64.readText()))
+                storeFile = ks
+                storeType = "PKCS12"
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
     }
 
     buildTypes {
