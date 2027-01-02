@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -61,7 +63,7 @@ android {
             val b64 = file("debug.keystore.b64")
             if (b64.exists()) {
                 val ks = file("debug.keystore.p12")
-                ks.writeBytes(java.util.Base64.getMimeDecoder().decode(b64.readText()))
+                ks.writeBytes(Base64.getMimeDecoder().decode(b64.readText()))
                 storeFile = ks
                 storeType = "PKCS12"
                 storePassword = "android"
