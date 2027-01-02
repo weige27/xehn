@@ -1252,6 +1252,18 @@ private fun OpenVpnNodeRow(
         }
     }
 
+    // 纯净度信息：S/A/B 档 + 当前共享人数 + 是否上次节点（节点记忆）。
+    // grade 为空说明是旧缓存、还没刷新过，只显示上次标记（若有）。
+    val purity = buildString {
+        if (n.grade.isNotEmpty()) {
+            append(tr(lang, "${n.grade}档 · 共享${n.sessions}人", "${n.grade} · ${n.sessions} shared"))
+        }
+        if (n.last) {
+            if (isNotEmpty()) append(" · ")
+            append(tr(lang, "★ 上次节点", "★ Last node"))
+        }
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1259,18 +1271,33 @@ private fun OpenVpnNodeRow(
             .padding(horizontal = 20.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            slot,
-            style = MaterialTheme.typography.labelMedium,
-            modifier = Modifier.weight(1f),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            color = when (n.cls) {
-                "residential" -> Color(0xFF15803D)
-                "datacenter" -> Color(0xFF92400E)
-                else -> MaterialTheme.colorScheme.onSurfaceVariant
-            },
-        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                slot,
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = when (n.cls) {
+                    "residential" -> Color(0xFF15803D)
+                    "datacenter" -> Color(0xFF92400E)
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+            if (purity.isNotEmpty()) {
+                Text(
+                    purity,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = if (n.last) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    fontWeight = if (n.last) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            }
+        }
         Spacer(Modifier.width(8.dp))
         Text(
             tail,
