@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - xehn-android
+      - ai-stable-build-test
   workflow_dispatch:
 
 concurrency:
