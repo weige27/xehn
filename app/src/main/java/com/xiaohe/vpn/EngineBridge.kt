@@ -441,6 +441,9 @@ object EngineBridge {
                         shared = n.optBoolean("shared"),
                         isp = n.optString("isp"),
                         asn = n.optString("as"),
+                        sessions = n.optInt("sessions"),
+                        grade = n.optString("grade"),
+                        last = n.optBoolean("last"),
                         measuredBps = speeds[n.optString("id")] ?: 0L,
                         handshakeMs = probes[n.optString("id")]?.ms ?: 0,
                         handshakeOk = probes[n.optString("id")]?.ok ?: false,
@@ -1028,6 +1031,12 @@ data class VpnGateNode(
     val shared: Boolean,
     val isp: String,
     val asn: String,
+    /** 当前共享人数（VPN Gate 自报）。AI 节点池的纯净度核心指标，越少越干净。 */
+    val sessions: Int = 0,
+    /** 纯净度等级：S = 共享 0–10 人，A = 11–30，B = 31–100，空 = 未分级。 */
+    val grade: String = "",
+    /** 是否为上一次成功连接的节点（引擎的节点记忆）。排序时排最前，保持 IP 稳定。 */
+    val last: Boolean = false,
     /**
      * 这台设备上一次连上它时实测到的出口吞吐（bps，0 = 没测过）。
      *
@@ -1077,20 +1086,38 @@ private fun probeRankOf(n: VpnGateNode): Int = when {
 private fun effectiveSpeedOf(n: VpnGateNode): Long =
     if (n.probeBps > 0) n.probeBps else n.measuredBps
 
+/**
+ * 节点候选排序（设置页编号与连接候选共用同一套，不能各写一套）。
+ *
+ * AI 节点池的顺序：上次节点（IP 稳定）> 家宽 > 纯净度（档位 → 共享人数）
+ * > 稳定性（真握手 → 实测延迟）> 速度。速度排最后：AI 聊天对带宽要求
+ * 极低，换一个快一点但共享人数多的节点，等于拿 IP 纯净度换用不上的速度。
+ */
 internal val vpnGateNodeOrder: Comparator<VpnGateNode> =
-    compareBy<VpnGateNode> {
-        when (it.cls) {
-            "residential" -> 0
-            "unknown", "degraded" -> 1
-            else -> 2
+    compareByDescending<VpnGateNode> { it.last }
+        .thenBy {
+            when (it.cls) {
+                "residential" -> 0
+                "unknown", "degraded" -> 1
+                else -> 2
+            }
         }
-    }
+        .thenBy {
+            when (it.grade) {
+                "S" -> 0
+                "A" -> 1
+                "B" -> 2
+                else -> 3
+            }
+        }
+        // 未分级（旧缓存）的共享人数不可信，垫到同档最后，避免 0 人误排第一。
+        .thenBy { if (it.grade.isEmpty()) Int.MAX_VALUE else it.sessions }
         .thenBy { probeRankOf(it) }
-        .thenBy { NodeSpeedStore.tier(effectiveSpeedOf(it)) }
-        .thenByDescending { effectiveSpeedOf(it) }
         .thenBy { if (it.hasProbe && it.handshakeOk) it.handshakeMs else 0 }
         .thenBy { if (it.hasMeasuredLatency) 0 else 1 }
         .thenBy { it.latencyMs.takeIf { l -> l > 0 } ?: it.pingMs }
+        .thenBy { NodeSpeedStore.tier(effectiveSpeedOf(it)) }
+        .thenByDescending { effectiveSpeedOf(it) }
 
 /**
  * 把随包的 Psiphon 种子数据铺到 `<filesDir>/engine/psiphon/`。

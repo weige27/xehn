@@ -79,6 +79,14 @@ type VPNGateNode struct {
 	// 与最近一次被抓到的时间戳（毫秒），用于跨源合并与过期淘汰。
 	Source string `json:"source,omitempty"`
 	SeenAt int64  `json:"seenAt,omitempty"`
+	// Grade 是纯净度等级（AI 节点池专用）：S = 共享 0–10 人，A = 11–30 人，
+	// B = 31–100 人，空 = 超过 100 人或尚未分级。给 UI 展示与排序用，
+	// 由 filterAINodesPost 在精选时写入。
+	Grade string `json:"grade,omitempty"`
+	// Last 表示这是「上一次成功连接的节点」（节点记忆，见 warpbackend 的
+	// openvpn-node-memory.json）。刷新时优先保留、候选排序时排最前，
+	// 目的是让出口 IP 尽量稳定，少触发 AI 服务的风控。
+	Last bool `json:"last,omitempty"`
 
 	Config string `json:"-"`
 }
@@ -548,6 +556,10 @@ type VPNGateFetchOptions struct {
 	ExistingNodes     []VPNGateNode
 	ExistingFetchedAt int64
 	ExcludeIDs        map[string]bool
+	// KeepNodeID 是「上一次成功连接的节点」ID（节点记忆）。非空时筛选会
+	// 优先保留它：即使共享人数涨到下一档（≤100）也留，排在池子最前；
+	// 超过 100 人、变成机房或已不在列表里则放弃，并在日志里说明。
+	KeepNodeID string
 	// 测试钩子（未设置时走默认实现）。
 	dialUnderlayFn func(context.Context, VPNGateFetchOptions) (*Session, error)
 	fetchTextFn    func(context.Context, *Session, VPNGateFetchOptions) (string, error)
@@ -647,8 +659,20 @@ func FetchVPNGate(ctx context.Context, o VPNGateFetchOptions) ([]VPNGateNode, er
 	)
 	o.report(fmt.Sprintf("节点去重合并：本次新抓 %d 个（主源 %d + 镜像 %d + Riseup %d），复用近 12h 缓存 %d 个，合计 %d 个（%d 个国家）",
 		liveUnique, len(primaryNodes), len(mirrorNodes), len(riseupNodes), cacheKept, len(nodes), countCountries(nodes)))
-nodes = filterAINodesPre(nodes)
-	o.report(fmt.Sprintf("AI 严格筛选（日韩 + 1~10人）：留存 %d 个候选节点，开始补证与测延迟…", len(nodes)))
+	// 上次节点在本轮列表里的原始状态（精选后用来报告保留/放弃的原因）。
+	var keepBefore *VPNGateNode
+	if o.KeepNodeID != "" {
+		for i := range nodes {
+			if nodes[i].ID == o.KeepNodeID {
+				n := nodes[i]
+				keepBefore = &n
+				break
+			}
+		}
+	}
+	nodes = filterAINodesPre(nodes, o.KeepNodeID)
+	o.report(fmt.Sprintf("AI 筛选预筛（日韩 + 共享≤100人，每国最多 %d 个候选）：留存 %d 个，开始补证与测延迟…",
+		aiPreCapPerCountry, len(nodes)))
 	// 只对尚未有非启发式分类结论的节点做 IP 补证，避免历史缓存节点反复耗尽 ip-api / ipwho.is 额度。
 	needEnrich := make([]VPNGateNode, 0, len(nodes))
 	seenNeed := make(map[string]bool)
@@ -751,8 +775,32 @@ nodes = filterAINodesPre(nodes)
 		}
 		return a.SpeedBps > b.SpeedBps
 	})
-	nodes = filterAINodesPost(nodes, 20)
-	o.report(fmt.Sprintf("AI 最终精选：日韩 1~10 人绿标家宽共 %d 个", len(nodes)))
+	nodes = filterAINodesPost(nodes, aiPoolPerCountry, o.KeepNodeID)
+	gradeCount := map[string]int{}
+	ccCount := map[string]int{}
+	keepKept := false
+	for _, n := range nodes {
+		gradeCount[n.Grade]++
+		ccCount[strings.ToUpper(n.CC)]++
+		if o.KeepNodeID != "" && n.ID == o.KeepNodeID {
+			keepKept = true
+		}
+	}
+	o.report(fmt.Sprintf("AI 最终精选：日本 %d 个 + 韩国 %d 个（S档 %d / A档 %d / B档 %d，均为绿标家宽）",
+		ccCount["JP"], ccCount["KR"], gradeCount["S"], gradeCount["A"], gradeCount["B"]))
+	if o.KeepNodeID != "" {
+		switch {
+		case keepKept:
+			o.report(fmt.Sprintf("节点记忆：上次节点 %s 仍在池中，已排到最前优先使用（保持 IP 稳定）", o.KeepNodeID))
+		case keepBefore == nil:
+			o.report(fmt.Sprintf("节点记忆：上次节点 %s 已不在本轮列表里，本次改用池中首选", o.KeepNodeID))
+		case keepBefore.Sessions > 100:
+			o.report(fmt.Sprintf("节点记忆：上次节点 %s 共享人数已涨到 %d 人（>100），放弃保留", o.KeepNodeID, keepBefore.Sessions))
+		default:
+			o.report(fmt.Sprintf("节点记忆：上次节点 %s 本轮未通过家宽筛选（补证后判为机房或公共中继），放弃保留",
+				o.KeepNodeID))
+		}
+	}
 	return nodes, nil
 }
 
@@ -769,63 +817,188 @@ func isNoisyPublicRelay(n VPNGateNode) bool {
 		strings.Contains(op, "daiyuu nobori")
 }
 
-func filterAINodesPre(nodes []VPNGateNode) []VPNGateNode {
-	out := make([]VPNGateNode, 0, len(nodes))
-	for _, n := range nodes {
-		if !isTargetCountry(n.CC) {
-			continue
-		}
-		if n.Sessions < 1 || n.Sessions > 10 {
+// ---- AI 节点池筛选（日韩 + 纯净度优先）----
+//
+// 这套筛选是 fork 自用版的核心：节点只用来上 Google AI Studio / ChatGPT /
+// Claude，出口 IP 的纯净与稳定比速度重要得多。所以顺序是：
+//
+//	纯净度（共享人数档位 → 具体人数 → 家宽）> 稳定性（实测延迟）> 速度
+//
+// 共享人数分三档：S = 0–10 人，A = 11–30 人，B = 31–100 人。先用 S 档
+// 凑每国目标数，不够再用 A 档、B 档补齐；超过 100 人一律不要（IP 早被
+// 共享得发黑）。0 人在用是最干净的，放行（测速/握手会验证它活没活）。
+const (
+	// aiPoolPerCountry 是每国最终保留的节点数（日本 10 + 韩国 10）。
+	aiPoolPerCountry = 10
+	// aiPreCapPerCountry 是补证前每国最多留的候选数。补证要花 ip-api /
+	// ipwho.is 额度，预筛先按纯净度砍到这个数，足够精选出 10 个又有余量
+	// 应对「查完发现是机房」的损耗。
+	aiPreCapPerCountry = 30
+	// aiISPMaxPerCountry 是同一运营商（AS/ISP）每国最多留几个。一家运营商
+	// 的网段被 AI 服务标记时整批一起死，池子要有运营商多样性；凑不够时
+	// 放宽补齐，不把池子卡空。
+	aiISPMaxPerCountry = 3
+)
+
+// aiGradeOf 按共享人数给纯净度等级；超过 100 人返回空（不进 AI 池）。
+func aiGradeOf(sessions int) string {
+	switch {
+	case sessions < 0:
+		return ""
+	case sessions <= 10:
+		return "S"
+	case sessions <= 30:
+		return "A"
+	case sessions <= 100:
+		return "B"
+	default:
+		return ""
+	}
+}
+
+// aiGradeRank 是等级的排序权重（越小越靠前）。
+func aiGradeRank(grade string) int {
+	switch grade {
+	case "S":
+		return 0
+	case "A":
+		return 1
+	case "B":
+		return 2
+	default:
+		return 3
+	}
+}
+
+// aiNodeLess 是 AI 池的统一排序：纯净度 > 稳定性（实测延迟）> 速度。
+func aiNodeLess(a, b VPNGateNode) bool {
+	if a.Last != b.Last {
+		return a.Last
+	}
+	if ra, rb := aiGradeRank(aiGradeOf(a.Sessions)), aiGradeRank(aiGradeOf(b.Sessions)); ra != rb {
+		return ra < rb
+	}
+	if a.Sessions != b.Sessions {
+		return a.Sessions < b.Sessions
+	}
+	// 有实测延迟的排前面（稳定性有证据），再比延迟大小。
+	if (a.LatencyMS > 0) != (b.LatencyMS > 0) {
+		return a.LatencyMS > 0
+	}
+	if a.LatencyMS != b.LatencyMS {
+		return a.LatencyMS < b.LatencyMS
+	}
+	return a.SpeedBps > b.SpeedBps
+}
+
+// aiISPKey 是运营商限量的分组键。优先用 AS，其次 ISP 名；两者都没有时
+// 用 IP 本身（未知运营商不互相限量，免得把池子卡空）。
+func aiISPKey(n VPNGateNode) string {
+	if as := strings.TrimSpace(n.AS); as != "" {
+		return "as:" + strings.ToLower(as)
+	}
+	if isp := strings.TrimSpace(n.ISP); isp != "" {
+		return "isp:" + strings.ToLower(isp)
+	}
+	return "ip:" + n.IP
+}
+
+// filterAINodesPre 是补证前的粗筛：只留日韩、共享 ≤100 人、非已知机房、
+// 非公共中继，并按纯净度排序后每国截到 aiPreCapPerCountry 个，控制补证
+// 额度。keepID（上次节点）只要还在 100 人以内就必留，不占截断名额。
+func filterAINodesPre(nodes []VPNGateNode, keepID string) []VPNGateNode {
+	byCC := map[string][]VPNGateNode{}
+	var keep *VPNGateNode
+	for i := range nodes {
+		n := nodes[i]
+		// Last 只认本轮的 keepID：旧缓存里可能留着上一轮的标记，不能串。
+		n.Last = keepID != "" && n.ID == keepID
+		if !isTargetCountry(n.CC) || aiGradeOf(n.Sessions) == "" {
 			continue
 		}
 		if n.Class == "datacenter" || isNoisyPublicRelay(n) {
 			continue
 		}
-		out = append(out, n)
+		if keepID != "" && n.ID == keepID {
+			kn := n
+			keep = &kn
+			continue
+		}
+		cc := strings.ToUpper(n.CC)
+		byCC[cc] = append(byCC[cc], n)
+	}
+	out := make([]VPNGateNode, 0, aiPreCapPerCountry*2+1)
+	if keep != nil {
+		out = append(out, *keep)
+	}
+	for _, cc := range []string{"JP", "KR"} {
+		list := byCC[cc]
+		sort.SliceStable(list, func(i, j int) bool { return aiNodeLess(list[i], list[j]) })
+		if len(list) > aiPreCapPerCountry {
+			list = list[:aiPreCapPerCountry]
+		}
+		out = append(out, list...)
 	}
 	return out
 }
 
-func filterAINodesPost(nodes []VPNGateNode, perCountryCap int) []VPNGateNode {
+// filterAINodesPost 是补证后的精选：只要绿标家宽，按纯净度排序，每国凑
+// perCountry 个（S 档不够用 A 档、B 档补），同一运营商每国最多
+// aiISPMaxPerCountry 个（凑不够时第二遍放宽补齐）。
+//
+// keepID（上次节点）只要仍是家宽且共享 ≤100 人就必留并排最前、计入
+// 每国名额：保持出口 IP 稳定比换一个略干净的新节点更重要。
+func filterAINodesPost(nodes []VPNGateNode, perCountry int, keepID string) []VPNGateNode {
+	if perCountry <= 0 {
+		perCountry = aiPoolPerCountry
+	}
 	res := make([]VPNGateNode, 0, len(nodes))
 	for _, n := range nodes {
-		if !isTargetCountry(n.CC) {
-			continue
-		}
-		if n.Sessions < 1 || n.Sessions > 10 {
+		if !isTargetCountry(n.CC) || aiGradeOf(n.Sessions) == "" {
 			continue
 		}
 		if n.Class != "residential" || isNoisyPublicRelay(n) {
 			continue
 		}
+		n.Grade = aiGradeOf(n.Sessions)
+		n.Last = keepID != "" && n.ID == keepID
 		res = append(res, n)
 	}
-	sort.SliceStable(res, func(i, j int) bool {
-		a, b := res[i], res[j]
-		if (a.LatencyMS > 0) != (b.LatencyMS > 0) {
-			return a.LatencyMS > 0
-		}
-		if a.Sessions != b.Sessions {
-			return a.Sessions < b.Sessions
-		}
-		if a.LatencyMS != b.LatencyMS {
-			return a.LatencyMS < b.LatencyMS
-		}
-		return a.SpeedBps > b.SpeedBps
-	})
-	if perCountryCap <= 0 {
-		return res
+	sort.SliceStable(res, func(i, j int) bool { return aiNodeLess(res[i], res[j]) })
+
+	picked := make([]bool, len(res))
+	ccCount := map[string]int{}
+	ispCount := map[string]int{}
+	out := make([]VPNGateNode, 0, perCountry*2)
+	pick := func(i int) {
+		picked[i] = true
+		ccCount[strings.ToUpper(res[i].CC)]++
+		ispCount[strings.ToUpper(res[i].CC)+"|"+aiISPKey(res[i])]++
+		out = append(out, res[i])
 	}
-	counts := map[string]int{}
-	out := make([]VPNGateNode, 0, len(res))
-	for _, n := range res {
-		cc := strings.ToUpper(n.CC)
-		if counts[cc] >= perCountryCap {
+	// 第一遍：上次节点必留；其余按顺序选，但同一运营商每国限量。
+	for i := range res {
+		cc := strings.ToUpper(res[i].CC)
+		if ccCount[cc] >= perCountry {
 			continue
 		}
-		counts[cc]++
-		out = append(out, n)
+		if !res[i].Last && ispCount[cc+"|"+aiISPKey(res[i])] >= aiISPMaxPerCountry {
+			continue
+		}
+		pick(i)
 	}
+	// 第二遍：运营商限量导致没凑够的，放宽补齐（顺序仍是纯净度优先）。
+	for i := range res {
+		if picked[i] {
+			continue
+		}
+		if ccCount[strings.ToUpper(res[i].CC)] >= perCountry {
+			continue
+		}
+		pick(i)
+	}
+	// 最终顺序：上次节点最前，其余纯净度优先（与候选排序口径一致）。
+	sort.SliceStable(out, func(i, j int) bool { return aiNodeLess(out[i], out[j]) })
 	return out
 }
 

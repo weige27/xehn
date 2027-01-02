@@ -406,7 +406,11 @@ func (b *warpBackend) markNativeEgressReady(nodeID string) {
 	b.subEgressCountry = ""
 	ports := b.subPorts
 	b.mu.Unlock()
-	b.clearOpenVPNFailure(nodeID)
+	// 原生出口真的开始转发 = 真实连接成功：记为上次节点（节点记忆），
+	// 下次刷新保留它、连接排第一，保持出口 IP 稳定。出口 IP 要等下面
+	// 异步查询才知道，这里先用节点自报 IP/国家兜底（VPN Gate 的出口
+	// 就是节点自己的公网 IP）。
+	b.rememberOpenVPNNodeSuccess(nodeID, "", "")
 	if ports == nil || ports.mixed <= 0 {
 		return
 	}

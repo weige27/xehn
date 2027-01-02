@@ -1134,7 +1134,7 @@ class WarpVpnService : VpnService() {
             val measured = nodes.count { it.measuredBps > 0 }
             if (measured > 0) {
                 EngineBridge.note(
-                    "[vpn] 中继速度记忆：$measured 个有实测记录，排序已按实测速度优先"
+                    "[vpn] 中继速度记忆：$measured 个有实测记录（排序仍以纯净度/上次节点优先，速度只作最后参考）"
                 )
             }
             val ranked = pickOpenVPNCandidates(s, nodes)
@@ -1175,6 +1175,8 @@ class WarpVpnService : VpnService() {
                 "[vpn] 本次第 $attempts/$OPENVPN_MAX_TRIES 个，候选共 ${ranked.size} 个：" +
                     "${nodeSlotLabel(nodes, first)}" +
                     "（${first.country} ${first.ip}:${first.port}，${first.classLabel}" +
+                    (if (first.grade.isNotEmpty()) "·${first.grade}档·共享${first.sessions}人" else "") +
+                    (if (first.last) "·上次节点" else "") +
                     (if (first.shared) "·共享" else "") + "，" +
                     (if (first.hasMeasuredLatency) "${first.latencyMs}ms" else "未测") + "，" +
                     "自报 ${if (first.speedBps > 0) "${first.speedBps / 1024} KB/s" else "未知"}，" +
@@ -1265,6 +1267,12 @@ class WarpVpnService : VpnService() {
             )
 
             if (bps >= OPENVPN_MIN_BPS) return
+            if (node.last) {
+                // 上次节点是靠节点记忆粘住的：只要能通就不因速度换点，
+                // 换 IP 对 AI 账号风控的伤害比慢一点大得多。
+                EngineBridge.note("[vpn] 当前是上次节点（IP 稳定优先），速度偏慢也保留，不换点")
+                return
+            }
             if (pinnedId.isNotEmpty() && node.id == pinnedId) {
                 EngineBridge.note("[vpn] 当前是手动钉死的节点，速度偏慢也保留（只记录速度）")
                 return
